@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>LihatCAD: viewer DWG dan DXF</title>
+<style>
+:root{--bar:#e7ecef;--ink:#14242e;--paper:#fff;--line:#b9c6ce;--hot:#c2410c}
+@media(prefers-color-scheme:dark){:root{--bar:#1b2a33;--ink:#dce7ec;--line:#3a505d;--hot:#fbbf24}}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{display:flex;flex-direction:column;background:var(--bar);color:var(--ink);font:15px system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;flex-wrap:wrap;gap:6px;padding:8px;align-items:center;border-bottom:1px solid var(--line)}
+button,summary{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:4px;padding:7px 12px;cursor:pointer;list-style:none}
+button[aria-pressed=true]{border-color:var(--hot);color:var(--hot)}
+details{position:relative}
+#layers{position:absolute;z-index:2;top:110%;left:0;background:var(--bar);border:1px solid var(--line);padding:8px;max-height:50vh;overflow:auto;width:220px}
+#layers label{display:block;padding:4px;overflow-wrap:anywhere}
+main{flex:1;min-height:0;position:relative;background:#101a21;touch-action:none;cursor:crosshair}
+main.light{background:#fff}
+#view{position:absolute;inset:0}
+#view svg{width:100%;height:100%;display:block}
+#view svg *{vector-effect:non-scaling-stroke;stroke-width:1px}
+#view svg text,#view svg tspan{stroke:none}
+.light #view [stroke="#fff"],.light #view [stroke="rgb(255,255,255)"]{stroke:#000}
+.light #view [fill="#fff"],.light #view [fill="rgb(255,255,255)"]{fill:#000}
+#msg{position:absolute;left:12px;right:12px;bottom:12px;color:#fbbf24;pointer-events:none}
+.light #msg{color:#c2410c}
+</style>
+</head>
+<body>
+<header>
+<button id="open">Buka file</button>
+<button id="fit">Pas layar</button>
+<button id="ruler" aria-pressed="false">Ukur</button>
+<button id="bg">Latar</button>
+<details><summary>Layer</summary><div id="layers">Belum ada file.</div></details>
+<span id="name"></span>
+<input id="file" type="file" hidden>
+</header>
+<main id="stage"><div id="view"></div><p id="msg">Ketuk “Buka file” untuk memilih gambar DWG atau DXF.</p></main>
+<script type="module">
+const $=id=>document.getElementById(id), NS='http://www.w3.org/2000/svg';
+const stage=$('stage'), view=$('view'), msg=$('msg');
+const LIB='https://cdn.jsdelivr.net/npm/@mlightcad/libredwg-web@0.9.10';
+let svg, vb, home, render, hidden=new Set(), measuring=false, pts=[], lib;
+
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const aci=n=>({1:'#f33',2:'#ff0',3:'#0f0',4:'#0ff',5:'#48f',6:'#f0f',8:'#888',9:'#bbb'}[n]||'#fff');
+
+/* ---------- DXF ---------- */
+function parseDXF(text){
+  const l=text.split(/\r\n|\r|\n/), ents=[], blocks={}, colors={};
+  let sec='', block=null, e=null, poly=null;
+  const flush=()=>{
+    if(!e) return;
+    const t=e.type;
+    if(t==='LAYER') colors[e.g[2]]=Math.abs(+e.g[62]||7);
+    else if(t==='BLOCK'){block={base:[+e.g[10]||0,+e.g[20]||0],ents:[]};blocks[e.g[2]]=block}
+    else if(t==='ENDBLK') block=null;
+    else if(t==='VERTEX'){ if(poly) poly.v.push([+e.g[10],+e.g[20],+e.g[42]||0]) }
+    else if(t==='SEQEND') poly=null;
+    else if(sec==='ENTITIES'||(sec==='BLOCKS'&&block)){
+      (block?block.ents:ents).push(e); if(t==='POLYLINE') poly=e;
+    }
+    e=null;
+  };
+  for(let i=0;i+1<l.length;i+=2){
+    const c=+l[i], v=l[i+1].trim();
+    if(c===0){flush(); if(v!=='SECTION'&&v!=='ENDSEC') e={type:v,g:{},v:[],x:[]}; continue}
+    if(!e){ if(c===2) sec=v; continue }
+    if(e.type==='LWPOLYLINE'){
+      if(c===10) e.v.push([+v,0,0]);
+      if(c===20&&e.v.length) e.v.at(-1)[1]=+v;
+      if(c===42&&e.v.length) e.v.at(-1)[2]=+v;
+    }
+    if(e.type==='SPLINE'){
+      if(c===10) e.v.push([+v,0]);
+      if(c===20&&e.v.length) e.v.at(-1)[1]=+v;
+      if(c===11) e.x.push([+v,0]);
+      if(c===21&&e.x.length) e.x.at(-1)[1]=+v;
+    }
+    if(e.type==='MTEXT'&&c===3) e.g[3]=(e.g[3]||'')+v; else e.g[c]=v;
+  }
+  flush();
+  return {ents,blocks,colors};
+}
+
+function path(v,closed){
+  if(!v.length) return '';
+  let d=`M${v[0][0]} ${v[0][1]}`;
+  const n=closed?v.length:v.length-1;
+  for(let i=0;i<n;i++){
+    const a=v[i], b=v[(i+1)%v.length], k=a[2];
+    if(k){
+      const r=Math.hypot(b[0]-a[0],b[1]-a[1])*(1+k*k)/(4*Math.abs(k));
+      d+=`A${r} ${r} 0 ${Math.abs(k)>1?1:0} ${k>0?1:0} ${b[0]} ${b[1]}`;
+    } else d+=`L${b[0]} ${b[1]}`;
+  }
+  return `<path d="${d}"/>`;
+}
+
+function shape(e,d,depth,parentLayer){
+  const g=e.g, n=k=>+g[k]||0, x=n(10), y=n(20), r=n(40);
+  const layer=(!g[8]||g[8]==='0')&&parentLayer?parentLayer:g[8]||'0';
+  if(depth===0&&hidden.has(layer)) return '';
+  let s='';
+  switch(e.type){
+    case 'LINE': s=`<line x1="${x}" y1="${y}" x2="${n(11)}" y2="${n(21)}"/>`; break;
+    case 'CIRCLE': s=`<circle cx="${x}" cy="${y}" r="${r}"/>`; break;
+    case 'ARC':{
+      const a=n(50)*Math.PI/180, b=n(51)*Math.PI/180, sweep=(b-a+2*Math.PI)%(2*Math.PI);
+      s=`<path d="M${x+r*Math.cos(a)} ${y+r*Math.sin(a)}A${r} ${r} 0 ${sweep>Math.PI?1:0} 1 ${x+r*Math.cos(b)} ${y+r*Math.sin(b)}"/>`; break;
+    }
+    case 'ELLIPSE':{
+      const mx=n(11), my=n(21), k=n(40), a=n(41), b=g[42]===undefined?2*Math.PI:n(42);
+      const sw=((b-a)%(2*Math.PI)+2*Math.PI)%(2*Math.PI)||2*Math.PI, v=[];
+      for(let i=0;i<=72;i++){const t=a+sw*i/72,c=Math.cos(t),q=Math.sin(t)*k;v.push([x+mx*c-my*q,y+my*c+mx*q,0])}
+      s=path(v); break;
+    }
+    case 'LWPOLYLINE': case 'POLYLINE': s=path(e.v,n(70)&1); break;
+    case 'SPLINE': s=path((e.x.length>1?e.x:e.v).map(p=>[p[0],p[1],0]),n(70)&1); break;
+    case 'SOLID': s=path([[x,y],[n(11),n(21)],[n(13),n(23)],[n(12),n(22)]],true); break;
+    case 'TEXT': case 'MTEXT': case 'ATTRIB':{
+      const t=((g[3]||'')+(g[1]||'')).replace(/\\P/g,' ').replace(/\\[A-Za-z][^;\\]*;/g,'').replace(/[{}]/g,'').replace(/%%d/gi,'°').replace(/%%c/gi,'Ø').replace(/%%p/gi,'±');
+      const rot=e.type==='MTEXT'&&g[11]!==undefined?Math.atan2(n(21),n(11))*180/Math.PI:n(50);
+      const top=e.type==='MTEXT'?r:0;
+      s=`<text transform="translate(${x} ${y}) rotate(${rot}) scale(1 -1)" y="${top}" font-size="${r||2.5}" fill="${aci(+g[62]||d.colors[layer]||7)}">${esc(t)}</text>`; break;
+    }
+    case 'INSERT': case 'DIMENSION':{
+      const b=d.blocks[g[2]];
+      if(!b||depth>6) return '';
+      const inner=b.ents.map(c=>shape(c,d,depth+1,layer)).join('');
+      s=e.type==='DIMENSION'?inner:`<g transform="translate(${x} ${y}) rotate(${n(50)}) scale(${+g[41]||1} ${+g[42]||1}) translate(${-b.base[0]} ${-b.base[1]})">${inner}</g>`; break;
+    }
+    default: return '';
+  }
+  return `<g stroke="${aci(+g[62]||d.colors[layer]||7)}" fill="none">${s}</g>`;
+}
+
+/* ---------- DWG ---------- */
+async function loadDWG(buf){
+  const m=await import(LIB+'/dist/libredwg-web.js');
+  lib ||= await m.LibreDwg.create(LIB+'/wasm');
+  const raw=lib.dwg_read_data(buf,m.Dwg_File_Type.DWG);
+  if(!raw) throw Error('File DWG tidak bisa dibaca.');
+  const db=lib.convert(raw); lib.dwg_free(raw);
+  // Tabel dilewati karena membuat konverter gagal
+  const ok=e=>e.type!=='TABLE'&&e.type!=='ACAD_TABLE';
+  const blocks=db.tables.BLOCK_RECORD.entries;
+  blocks.forEach(b=>b.entities=(b.entities||[]).filter(ok));
+  const all=db.entities.filter(ok);
+  return {
+    layers:[...new Set(all.map(e=>e.layer))],
+    draw:()=>lib.dwg_to_svg({...db,entities:all.filter(e=>!hidden.has(e.layer))})
+  };
+}
+
+function loadDXF(buf){
+  let text=new TextDecoder().decode(buf);
+  if(text.startsWith('AutoCAD Binary DXF')) throw Error('DXF biner belum didukung. Simpan ulang sebagai DXF ASCII.');
+  const d=parseDXF(text);
+  if(!d.ents.length) throw Error('Tidak ada objek yang bisa ditampilkan.');
+  return {
+    layers:[...new Set(d.ents.map(e=>e.g[8]||'0'))],
+    draw:()=>`<svg xmlns="${NS}"><g transform="scale(1 -1)">${d.ents.map(e=>shape(e,d,0)).join('')}</g></svg>`
+  };
+}
+
+/* ---------- Tampilan ---------- */
+const apply=()=>svg.setAttribute('viewBox',vb.join(' '));
+function fit(){ if(!svg) return; vb=[...home]; apply(); }
+function draw(keep){
+  view.innerHTML=render.draw();
+  svg=view.querySelector('svg');
+  svg.setAttribute('width','100%'); svg.setAttribute('height','100%');
+  svg.setAttribute('preserveAspectRatio','xMidYMid meet');
+  if(!keep){
+    svg.removeAttribute('viewBox');
+    const root=document.createElementNS(NS,'g');
+    [...svg.children].filter(c=>c.tagName!=='defs').forEach(c=>root.append(c));
+    svg.append(root);
+    const b=root.getBBox(), p=Math.max(b.width,b.height)*.03||10;
+    home=[b.x-p,b.y-p,b.width+2*p,b.height+2*p];
+    vb=[...home];
+  }
+  pts=[]; apply();
+}
+
+$('open').onclick=()=>$('file').click();
+$('file').onchange=async ev=>{
+  const f=ev.target.files[0]; if(!f) return;
+  msg.textContent='Membuka '+f.name+'…';
+  try{
+    const buf=await f.arrayBuffer();
+    hidden=new Set();
+    render=/\.dwg$/i.test(f.name)?await loadDWG(buf):loadDXF(buf);
+    draw(false);
+    $('name').textContent=f.name; msg.textContent='';
+    $('layers').replaceChildren(...render.layers.map(name=>{
+      const lab=document.createElement('label'), c=document.createElement('input');
+      c.type='checkbox'; c.checked=true;
+      c.onchange=()=>{c.checked?hidden.delete(name):hidden.add(name); draw(true)};
+      lab.append(c,' '+name); return lab;
+    }));
+  }catch(err){ msg.textContent='Gagal membuka file: '+err.message; }
+  ev.target.value='';
+};
+$('fit').onclick=fit;
+$('bg').onclick=()=>stage.classList.toggle('light');
+$('ruler').onclick=()=>{
+  measuring=!measuring; pts=[];
+  $('ruler').setAttribute('aria-pressed',measuring);
+  msg.textContent=measuring?'Ketuk dua titik untuk mengukur jarak.':'';
+};
+
+const toDraw=(x,y)=>new DOMPoint(x,y).matrixTransform(svg.getScreenCTM().inverse());
+function zoom(x,y,k){
+  const p=toDraw(x,y);
+  vb=[p.x-(p.x-vb[0])*k,p.y-(p.y-vb[1])*k,vb[2]*k,vb[3]*k]; apply();
+}
+stage.addEventListener('wheel',e=>{e.preventDefault(); if(svg) zoom(e.clientX,e.clientY,e.deltaY>0?1.15:1/1.15)},{passive:false});
+
+const touch=new Map(); let moved=0;
+stage.onpointerdown=e=>{stage.setPointerCapture(e.pointerId); if(!touch.size) moved=0; touch.set(e.pointerId,[e.clientX,e.clientY])};
+stage.onpointermove=e=>{
+  const old=touch.get(e.pointerId); if(!old||!svg) return;
+  const now=[e.clientX,e.clientY], other=[...touch].find(t=>t[0]!==e.pointerId)?.[1];
+  moved+=Math.hypot(now[0]-old[0],now[1]-old[1]);
+  const mid=p=>other?[(p[0]+other[0])/2,(p[1]+other[1])/2]:p;
+  const a=toDraw(...mid(old)), b=toDraw(...mid(now));
+  vb[0]+=a.x-b.x; vb[1]+=a.y-b.y; apply();
+  if(other){
+    const d=p=>Math.hypot(p[0]-other[0],p[1]-other[1]);
+    if(d(now)) zoom(...mid(now),d(old)/d(now));
+  }
+  touch.set(e.pointerId,now);
+};
+stage.onpointerup=e=>{
+  touch.delete(e.pointerId);
+  if(!measuring||!svg||moved>8||touch.size) return;
+  pts.push(toDraw(e.clientX,e.clientY));
+  if(pts.length===2){
+    const [a,b]=pts;
+    msg.textContent=`Jarak: ${Math.hypot(b.x-a.x,b.y-a.y).toFixed(2)} satuan gambar`;
+    pts=[];
+  } else msg.textContent='Ketuk titik kedua.';
+};
+stage.onpointercancel=e=>touch.delete(e.pointerId);
+</script>
+</body>
+</html>
